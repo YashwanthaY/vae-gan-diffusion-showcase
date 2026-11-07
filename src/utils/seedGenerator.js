@@ -60,3 +60,4 @@ export async function sha1Hex(data) {
     return (h + h + h).slice(0, 40);
   }
 }
+
