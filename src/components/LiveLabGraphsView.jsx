@@ -3,7 +3,7 @@ import {
   BarChart2, Download, AlertCircle, Sparkles, Layers,
   Activity, ArrowDown, ArrowUp, Info, Eye, Check
 } from 'lucide-react';
-import { Line, Bar, Scatter } from 'react-chartjs-2';
+import { Line, Scatter } from 'react-chartjs-2';
 import { CANONICAL_METRICS, BENCHMARK_FOOTNOTE } from '../data/metrics.js';
 import {
   computeChannelHistogram,
@@ -14,13 +14,12 @@ import {
   fft2,
   radialPowerSpectrum,
   pcaProject,
+  computeBatchCentroidSpread,
+  computePcaTakeaway,
+  computeFftHfRatio,
+  computeFftTakeaway,
+  computeHistogramTakeaway,
 } from '../lib/imageStats.js';
-
-// Precomputed CIFAR-10 training set distribution reference (from 50,000 images)
-const CIFAR10_TRAIN_REF = {
-  means: [0.4914, 0.4822, 0.4465],
-  stds:  [0.2470, 0.2435, 0.2616],
-};
 
 const MODEL_THEMES = {
   vae:  { name: 'β-VAE',   hex: '#34D399', bgRgba: 'rgba(52, 211, 153, 0.2)', borderClass: 'border-emerald-500/30', textClass: 'text-emerald-400' },
@@ -37,7 +36,7 @@ async function extractTilePixels(tileUrls) {
     try {
       const img = new Image();
       img.crossOrigin = 'anonymous';
-      await new Promise((resolve, reject) => {
+      await new Promise((resolve) => {
         img.onload = resolve;
         img.onerror = resolve; // Graceful resolve on error
         img.src = url;
@@ -58,6 +57,52 @@ async function extractTilePixels(tileUrls) {
   return pixelBuffers;
 }
 
+/**
+ * Per-Chart High-DPI PNG Exporter
+ */
+function ChartExportBtn({ chartRef, filename }) {
+  const handleExport = (e) => {
+    e.stopPropagation();
+    const chart = chartRef?.current;
+    if (!chart) return;
+    const url = chart.toBase64Image?.('image/png', 3.0) || chart.canvas?.toDataURL?.('image/png');
+    if (!url) return;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename || 'chart.png';
+    a.click();
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleExport}
+      title="Download chart as PNG (300 DPI)"
+      className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-700/80 text-xs font-sans font-medium text-slate-300 hover:text-cyan-300 transition-colors cursor-pointer"
+    >
+      <Download className="w-3.5 h-3.5 text-cyan-400" />
+      <span>PNG</span>
+    </button>
+  );
+}
+
+/**
+ * Fallback for missing individual fields in reference_stats.json
+ */
+function ChartMissingFallback({ title, missingField, description }) {
+  return (
+    <div className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 text-center space-y-1.5">
+      <AlertCircle className="w-4 h-4 text-amber-400 mx-auto" />
+      <div className="text-sm font-sans font-bold text-amber-300">
+        {title}: {missingField} missing
+      </div>
+      <p className="text-xs font-sans text-slate-400 leading-tight">
+        {description || 'Refer to MISSING_ASSETS.md for generating this reference metric.'}
+      </p>
+    </div>
+  );
+}
+
 export default function LiveLabGraphsView({
   tilesMap = {},
   runResult = null,
@@ -70,6 +115,25 @@ export default function LiveLabGraphsView({
   const [refStatsMissing, setRefStatsMissing] = useState(false);
   const [comparePrev, setComparePrev] = useState(false);
   const [isProcessing, setIsProcessing] = useState(true);
+
+  // Per-chart export refs
+  const histVaeRef = useRef(null);
+  const histWganRef = useRef(null);
+  const histDdpmRef = useRef(null);
+
+  const pcaVaeRef = useRef(null);
+  const pcaWganRef = useRef(null);
+  const pcaDdpmRef = useRef(null);
+
+  const fftVaeRef = useRef(null);
+  const fftWganRef = useRef(null);
+  const fftDdpmRef = useRef(null);
+
+  const chartRefs = {
+    hist: { vae: histVaeRef, wgan: histWganRef, ddpm: histDdpmRef },
+    pca:  { vae: pcaVaeRef,  wgan: pcaWganRef,  ddpm: pcaDdpmRef },
+    fft:  { vae: fftVaeRef,  wgan: fftWganRef,  ddpm: fftDdpmRef },
+  };
 
   // Load public/data/json/reference_stats.json if available
   useEffect(() => {
@@ -108,7 +172,6 @@ export default function LiveLabGraphsView({
         const pixelBuffers = await extractTilePixels(tiles);
 
         // Aggregate 16 tiles into single channel histogram
-        const totalPixels = pixelBuffers.length * 1024;
         const combR = new Float64Array(32);
         const combG = new Float64Array(32);
         const combB = new Float64Array(32);
@@ -121,15 +184,14 @@ export default function LiveLabGraphsView({
         pixelBuffers.forEach((buf, idx) => {
           const hist = computeChannelHistogram(buf, 32);
           for (let b = 0; b < 32; b++) {
-            combR[b] += hist.r[b] / pixelBuffers.length;
-            combG[b] += hist.g[b] / pixelBuffers.length;
-            combB[b] += hist.b[b] / pixelBuffers.length;
+            combR[b] += hist.r[b] / (pixelBuffers.length || 1);
+            combG[b] += hist.g[b] / (pixelBuffers.length || 1);
+            combB[b] += hist.b[b] / (pixelBuffers.length || 1);
           }
 
           const sharp = laplacianVariance(buf, 32, 32);
           const colour = colourfulness(buf);
 
-          // Mean brightness
           let bSum = 0;
           for (let p = 0; p < buf.length; p += 4) {
             bSum += (0.299 * buf[p] + 0.587 * buf[p + 1] + 0.114 * buf[p + 2]) / 255;
@@ -152,56 +214,75 @@ export default function LiveLabGraphsView({
         // Pairwise diversity
         const div = pairwiseDiversity(pixelBuffers);
 
-        // 2D FFT radial power spectrum on the first tile / average over batch
-        let avgSpectrum = new Float64Array(16);
-        pixelBuffers.slice(0, 4).forEach(buf => {
-          const grey = new Float64Array(1024);
-          for (let i = 0, g = 0; i < buf.length; i += 4, g++) {
-            grey[g] = (0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2]) / 255;
-          }
-          const { real, imag } = fft2(grey, 32, 32);
-          const spec = radialPowerSpectrum(real, imag, 32, 32, 16);
-          for (let b = 0; b < 16; b++) avgSpectrum[b] += spec[b] / 4;
-        });
+        // 2D FFT radial power spectrum averaged over batch
+        const avgSpectrum = new Float64Array(16);
+        const sliceCount = Math.min(pixelBuffers.length, 16);
+        if (sliceCount > 0) {
+          pixelBuffers.slice(0, sliceCount).forEach(buf => {
+            const grey = new Float64Array(1024);
+            for (let i = 0, g = 0; i < buf.length; i += 4, g++) {
+              grey[g] = (0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2]) / 255;
+            }
+            const { real, imag } = fft2(grey, 32, 32);
+            const spec = radialPowerSpectrum(real, imag, 32, 32, 16);
+            for (let b = 0; b < 16; b++) avgSpectrum[b] += spec[b] / sliceCount;
+          });
+        }
 
-        // PCA points if reference_stats exists
+        // 1. Histogram & Wasserstein W1 vs real CIFAR-10 training set
+        let w1Dist = 0;
+        if (referenceStats?.channel_histogram_32bins && referenceStats.channel_histogram_32bins.length >= 3) {
+          const refR = referenceStats.channel_histogram_32bins[0];
+          const refG = referenceStats.channel_histogram_32bins[1];
+          const refB = referenceStats.channel_histogram_32bins[2];
+          const w1R = wasserstein1(combR, refR);
+          const w1G = wasserstein1(combG, refG);
+          const w1B = wasserstein1(combB, refB);
+          w1Dist = (w1R + w1G + w1B) / 3;
+        }
+        const histogramTakeaway = computeHistogramTakeaway(w1Dist);
+
+        // 2. PCA Points & Spread vs real CIFAR-10
         let pcaPoints = [];
         let pcaSpread = 0;
-        if (referenceStats?.pca) {
+        let pcaSpreadRatio = 1.0;
+        let pcaTakeaway = 'Awaiting reference PCA data…';
+
+        if (referenceStats?.pca?.mean && referenceStats?.pca?.components) {
           pcaPoints = pixelBuffers.map(buf =>
             pcaProject(buf, referenceStats.pca.mean, referenceStats.pca.components)
           );
-          // Batch centroid spread
-          if (pcaPoints.length > 0) {
-            const meanPc1 = pcaPoints.reduce((s, p) => s + p.pc1, 0) / pcaPoints.length;
-            const meanPc2 = pcaPoints.reduce((s, p) => s + p.pc2, 0) / pcaPoints.length;
-            const dists = pcaPoints.map(p => Math.sqrt((p.pc1 - meanPc1) ** 2 + (p.pc2 - meanPc2) ** 2));
-            pcaSpread = dists.reduce((s, d) => s + d, 0) / dists.length;
+          pcaSpread = computeBatchCentroidSpread(pcaPoints);
+          if (referenceStats.pca.reference_points && referenceStats.pca.reference_points.length > 0) {
+            const refSpread = computeBatchCentroidSpread(referenceStats.pca.reference_points);
+            pcaSpreadRatio = refSpread > 0 ? (pcaSpread / refSpread) : 1.0;
+            pcaTakeaway = computePcaTakeaway(pcaSpreadRatio);
           }
         }
 
-        // Wasserstein distance vs CIFAR-10 Gaussian approximation
-        // Construct approximate reference Gaussian histogram
-        const refHistR = new Float64Array(32);
-        for (let b = 0; b < 32; b++) {
-          const x = (b + 0.5) / 32;
-          const z = (x - CIFAR10_TRAIN_REF.means[0]) / CIFAR10_TRAIN_REF.stds[0];
-          refHistR[b] = Math.exp(-0.5 * z * z);
+        // 3. FFT Radial Spectrum & High-Frequency Power Ratio vs real CIFAR-10
+        let hfRatio = 1.0;
+        let fftTakeaway = 'Awaiting spectrum…';
+        if (referenceStats?.radial_spectrum_real && referenceStats.radial_spectrum_real.length >= 16) {
+          hfRatio = computeFftHfRatio(avgSpectrum, referenceStats.radial_spectrum_real);
+          fftTakeaway = computeFftTakeaway(hfRatio);
         }
-        const rSum = refHistR.reduce((s, v) => s + v, 0);
-        for (let b = 0; b < 32; b++) refHistR[b] /= rSum;
-        const w1Dist = wasserstein1(combR, refHistR);
 
         results[m] = {
           histogram: { r: combR, g: combG, b: combB },
           wassersteinDist: w1Dist,
+          histogramTakeaway,
           diversity: div,
           meanSharpness: pixelBuffers.length ? totalSharpness / pixelBuffers.length : 0,
           meanColourfulness: pixelBuffers.length ? totalColourfulness / pixelBuffers.length : 0,
           meanBrightness: pixelBuffers.length ? totalBrightness / pixelBuffers.length : 0,
           spectrum: avgSpectrum,
+          fftHfRatio: hfRatio,
+          fftTakeaway,
           pcaPoints,
           pcaSpread,
+          pcaSpreadRatio,
+          pcaTakeaway,
           perImageMetrics,
         };
       }
@@ -224,8 +305,9 @@ export default function LiveLabGraphsView({
       legend: {
         labels: {
           color: '#cbd5e1',
-          font: { family: 'JetBrains Mono', size: 10 },
-          boxWidth: 10,
+          font: { family: 'Inter, system-ui, sans-serif', size: 11 },
+          boxWidth: 12,
+          usePointStyle: false,
         },
       },
       tooltip: {
@@ -234,15 +316,17 @@ export default function LiveLabGraphsView({
         borderWidth: 1,
         titleColor: '#f8fafc',
         bodyColor: '#38bdf8',
+        titleFont: { family: 'Inter, system-ui, sans-serif', size: 12 },
+        bodyFont: { family: 'JetBrains Mono', size: 11 },
       },
     },
     scales: {
       x: {
-        ticks: { color: '#64748b', font: { size: 9, family: 'JetBrains Mono' } },
+        ticks: { color: '#94a3b8', font: { size: 11, family: 'Inter, system-ui, sans-serif' } },
         grid: { color: 'rgba(255, 255, 255, 0.05)' },
       },
       y: {
-        ticks: { color: '#64748b', font: { size: 9, family: 'JetBrains Mono' } },
+        ticks: { color: '#94a3b8', font: { size: 11, family: 'Inter, system-ui, sans-serif' } },
         grid: { color: 'rgba(255, 255, 255, 0.05)' },
       },
     },
@@ -251,35 +335,35 @@ export default function LiveLabGraphsView({
   const models = ['vae', 'wgan', 'ddpm'];
 
   return (
-    <div className="space-y-10">
+    <div className="space-y-10 font-sans">
       {/* Top Banner: Graphs View Explanation & Compare Toggle */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 p-4 rounded-3xl bg-slate-900/80 border border-slate-800">
         <div>
           <div className="flex items-center space-x-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-purple-400 animate-pulse" />
-            <h3 className="text-base font-bold text-white tracking-tight font-heading">
+            <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse" />
+            <h3 className="text-base sm:text-lg font-bold text-white tracking-tight font-sans">
               Graphs View: Real-Time Mathematical Computer Vision
             </h3>
           </div>
-          <p className="text-xs font-mono text-slate-400 mt-0.5">
-            Evaluated directly on the 16 generated tiles per model with uniform x/y axis scales.
+          <p className="text-xs sm:text-sm font-sans text-slate-300 mt-0.5">
+            Evaluated directly on the 16 generated tiles per model with empirical CIFAR-10 training reference data.
           </p>
         </div>
 
         <div className="flex items-center space-x-3">
           {runHistory.length > 1 && (
-            <label className="flex items-center space-x-2 text-xs font-mono text-slate-300 cursor-pointer">
+            <label className="flex items-center space-x-2 text-xs sm:text-sm font-sans text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
                 checked={comparePrev}
                 onChange={e => setComparePrev(e.target.checked)}
-                className="rounded bg-slate-950 border-slate-700 text-purple-500 focus:ring-purple-500"
+                className="rounded bg-slate-950 border-slate-700 text-cyan-500 focus:ring-cyan-500"
               />
               <span>Compare with previous run</span>
             </label>
           )}
 
-          <span className="px-2.5 py-1 rounded-xl bg-purple-950/50 border border-purple-500/30 text-[11px] font-mono text-purple-300">
+          <span className="px-3 py-1 rounded-xl bg-cyan-950/50 border border-cyan-500/30 text-xs font-mono text-cyan-300">
             N = 16 Tiles / Model
           </span>
         </div>
@@ -292,6 +376,10 @@ export default function LiveLabGraphsView({
           const stats = modelStats?.[m];
           const rawM = CANONICAL_METRICS[m];
 
+          const isHistRefMissing = !referenceStats?.channel_histogram_32bins;
+          const isPcaMissing = !referenceStats?.pca?.reference_points || !referenceStats?.pca?.components;
+          const isFftMissing = !referenceStats?.radial_spectrum_real;
+
           return (
             <div
               key={m}
@@ -300,194 +388,320 @@ export default function LiveLabGraphsView({
               {/* Column Model Header */}
               <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
                 <div>
-                  <h4 className={`text-xl font-extrabold font-heading ${theme.textClass}`}>
+                  <h4 className={`text-xl font-bold font-sans ${theme.textClass}`}>
                     {theme.name}
                   </h4>
-                  <span className="text-[11px] font-mono text-slate-400">
+                  <span className="text-xs sm:text-sm font-sans text-slate-400 font-medium">
                     {rawM.params}
                   </span>
                 </div>
-                <div className="text-right font-mono text-xs text-slate-400">
-                  <span className="block font-bold text-white">{rawM.latency} ms/img</span>
-                  <span className="text-[10px] text-slate-500">Tesla T4</span>
+                <div className="text-right font-sans text-xs text-slate-400">
+                  <span className="block font-bold text-white text-sm">{rawM.latency} ms/img</span>
+                  <span className="text-xs text-slate-500 font-mono">Tesla T4</span>
                 </div>
               </div>
 
               {/* 1. Distribution of Pixels (32 bins) */}
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-mono font-bold text-slate-300">
-                    1. Pixel Distribution (RGB 32 Bins)
+                  <span className="text-sm font-semibold font-sans text-slate-200">
+                    1. Pixel Distribution
                   </span>
-                  <span className="text-[10px] font-mono text-cyan-300">
-                    W₁ = {stats ? stats.wassersteinDist.toFixed(3) : '—'}
-                  </span>
-                </div>
-
-                <div className="h-44 w-full bg-slate-950/70 rounded-2xl border border-slate-800 p-2 relative">
-                  {stats ? (
-                    <Line
-                      data={{
-                        labels: Array.from({ length: 32 }, (_, i) => i * 8),
-                        datasets: [
-                          {
-                            label: 'R Channel',
-                            data: Array.from(stats.histogram.r),
-                            borderColor: '#ef4444',
-                            backgroundColor: 'transparent',
-                            borderWidth: 1.5,
-                            pointRadius: 0,
-                          },
-                          {
-                            label: 'G Channel',
-                            data: Array.from(stats.histogram.g),
-                            borderColor: '#22c55e',
-                            backgroundColor: 'transparent',
-                            borderWidth: 1.5,
-                            pointRadius: 0,
-                          },
-                          {
-                            label: 'B Channel',
-                            data: Array.from(stats.histogram.b),
-                            borderColor: '#3b82f6',
-                            backgroundColor: 'transparent',
-                            borderWidth: 1.5,
-                            pointRadius: 0,
-                          },
-                        ],
-                      }}
-                      options={{
-                        ...commonOptions,
-                        scales: {
-                          ...commonOptions.scales,
-                          y: { min: 0, max: 0.15, ...commonOptions.scales.y },
-                        },
-                      }}
-                    />
-                  ) : (
-                    <div className="h-full flex items-center justify-center text-xs font-mono text-slate-500 animate-pulse">
-                      Computing histogram…
-                    </div>
-                  )}
-                </div>
-                <p className="text-[10px] font-mono text-slate-500 leading-tight">
-                  Normalized pixel intensity density across 16 tiles. W₁ distance to CIFAR-10 training set.
-                </p>
-              </div>
-
-              {/* 2. Where the Images Sit: Pixel-Space PCA */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-mono font-bold text-slate-300">
-                    2. Pixel-Space PCA Scatter
-                  </span>
-                  <span className="text-[10px] font-mono text-slate-500">
-                    Diagnostic
-                  </span>
-                </div>
-
-                {refStatsMissing ? (
-                  <div className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 text-center space-y-1.5">
-                    <AlertCircle className="w-4 h-4 text-amber-400 mx-auto" />
-                    <div className="text-xs font-mono font-bold text-amber-300">
-                      reference_stats.json missing
-                    </div>
-                    <p className="text-[10px] font-mono text-slate-400 leading-tight">
-                      Run Kaggle cell kaggle_reference_stats.py to export PCA projection components.
-                    </p>
+                  <div className="flex items-center space-x-2">
+                    <span className="text-xs font-mono text-cyan-300" title="W1 distance vs CIFAR-10 training set">
+                      W₁: {stats ? stats.wassersteinDist.toFixed(3) : '—'}
+                    </span>
+                    <ChartExportBtn chartRef={chartRefs.hist[m]} filename={`${m}_pixel_distribution.png`} />
                   </div>
+                </div>
+
+                {isHistRefMissing ? (
+                  <ChartMissingFallback
+                    title="Pixel Distribution"
+                    missingField="channel_histogram_32bins"
+                    description="Run scripts/make_reference_stats.py to compile CIFAR-10 channel histograms."
+                  />
                 ) : (
-                  <div className="h-44 w-full bg-slate-950/70 rounded-2xl border border-slate-800 p-2 relative">
-                    {stats && stats.pcaPoints.length > 0 ? (
-                      <Scatter
+                  <div className="h-48 w-full bg-slate-900/90 rounded-2xl border border-slate-700/80 p-2.5 relative">
+                    {stats ? (
+                      <Line
+                        ref={chartRefs.hist[m]}
                         data={{
+                          labels: Array.from({ length: 32 }, (_, i) => Math.round(i * 8.22)),
                           datasets: [
                             {
-                              label: '16 Generated Tiles',
-                              data: stats.pcaPoints.map(p => ({ x: p.pc1, y: p.pc2 })),
-                              backgroundColor: theme.hex,
-                              pointRadius: 4,
+                              label: 'Generated R',
+                              data: Array.from(stats.histogram.r),
+                              borderColor: '#ef4444',
+                              backgroundColor: '#ef4444',
+                              borderWidth: 1.8,
+                              pointRadius: 0,
+                            },
+                            {
+                              label: 'Generated G',
+                              data: Array.from(stats.histogram.g),
+                              borderColor: '#22c55e',
+                              backgroundColor: '#22c55e',
+                              borderWidth: 1.8,
+                              pointRadius: 0,
+                            },
+                            {
+                              label: 'Generated B',
+                              data: Array.from(stats.histogram.b),
+                              borderColor: '#3b82f6',
+                              backgroundColor: '#3b82f6',
+                              borderWidth: 1.8,
+                              pointRadius: 0,
+                            },
+                            // CIFAR-10 real training set reference as dashed black/charcoal lines
+                            {
+                              label: 'Real CIFAR-10 R (ref)',
+                              data: referenceStats.channel_histogram_32bins[0],
+                              borderColor: '#020617',
+                              backgroundColor: '#020617',
+                              borderDash: [5, 4],
+                              borderWidth: 2,
+                              pointRadius: 0,
+                            },
+                            {
+                              label: 'Real CIFAR-10 G (ref)',
+                              data: referenceStats.channel_histogram_32bins[1],
+                              borderColor: '#1e293b',
+                              backgroundColor: '#1e293b',
+                              borderDash: [5, 4],
+                              borderWidth: 2,
+                              pointRadius: 0,
+                            },
+                            {
+                              label: 'Real CIFAR-10 B (ref)',
+                              data: referenceStats.channel_histogram_32bins[2],
+                              borderColor: '#334155',
+                              backgroundColor: '#334155',
+                              borderDash: [5, 4],
+                              borderWidth: 2,
+                              pointRadius: 0,
                             },
                           ],
                         }}
                         options={{
                           ...commonOptions,
                           scales: {
-                            x: { min: -1.5, max: 1.5, ...commonOptions.scales.x },
-                            y: { min: -1.5, max: 1.5, ...commonOptions.scales.y },
+                            x: {
+                              ...commonOptions.scales.x,
+                              title: {
+                                display: true,
+                                text: 'Pixel intensity (0-255)',
+                                color: '#94a3b8',
+                                font: { family: 'Inter, system-ui, sans-serif', size: 12, weight: '600' },
+                              },
+                            },
+                            y: {
+                              ...commonOptions.scales.y,
+                              min: 0,
+                              title: {
+                                display: true,
+                                text: 'Share of pixels',
+                                color: '#94a3b8',
+                                font: { family: 'Inter, system-ui, sans-serif', size: 12, weight: '600' },
+                              },
+                            },
                           },
                         }}
                       />
                     ) : (
-                      <div className="h-full flex items-center justify-center text-xs font-mono text-slate-500">
-                        PCA reference coordinates ready
+                      <div className="h-full flex items-center justify-center text-xs font-sans text-slate-500 animate-pulse">
+                        Computing histogram…
                       </div>
                     )}
                   </div>
                 )}
-                <p className="text-[10px] font-mono text-slate-500 leading-tight">
-                  Tight clustering indicates mode collapse; wide spread matches real manifold diversity.
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-xs font-mono text-slate-400">
+                    <span>W₁ vs CIFAR-10 train (lower = closer)</span>
+                    <span className="text-cyan-300 font-bold">{stats ? stats.wassersteinDist.toFixed(3) : '—'}</span>
+                  </div>
+                  <p className="text-xs sm:text-sm font-sans text-slate-300 leading-relaxed bg-slate-900/60 p-2.5 rounded-xl border border-slate-800/80">
+                    {stats?.histogramTakeaway || 'Computing distribution…'}
+                  </p>
+                </div>
+              </div>
+
+              {/* 2. Where the Images Sit: Pixel-Space PCA */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-semibold font-sans text-slate-200">
+                    2. Pixel-Space PCA Scatter
+                  </span>
+                  <div className="flex items-center space-x-2">
+                    <span className="text-xs font-mono text-cyan-300" title="Generated spread vs real CIFAR-10 spread">
+                      Spread: {stats ? `${stats.pcaSpreadRatio.toFixed(2)}x` : '—'}
+                    </span>
+                    <ChartExportBtn chartRef={chartRefs.pca[m]} filename={`${m}_pca_scatter.png`} />
+                  </div>
+                </div>
+
+                {isPcaMissing ? (
+                  <ChartMissingFallback
+                    title="Pixel-Space PCA"
+                    missingField="pca components / reference_points"
+                    description="Run scripts/make_reference_stats.py to export PCA projection components."
+                  />
+                ) : (
+                  <div className="h-48 w-full bg-slate-900/90 rounded-2xl border border-slate-700/80 p-2.5 relative">
+                    {stats && stats.pcaPoints.length > 0 ? (
+                      <Scatter
+                        ref={chartRefs.pca[m]}
+                        data={{
+                          datasets: [
+                            {
+                              label: 'CIFAR-10 Real (1,000 ref)',
+                              data: (referenceStats?.pca?.reference_points || []).map(p => ({ x: p[0], y: p[1] })),
+                              backgroundColor: 'rgba(148, 163, 184, 0.35)',
+                              pointRadius: 2,
+                              pointHoverRadius: 3,
+                            },
+                            {
+                              label: `${theme.name} (16 tiles)`,
+                              data: stats.pcaPoints.map(p => ({ x: p.pc1, y: p.pc2 })),
+                              backgroundColor: theme.hex,
+                              borderColor: '#ffffff',
+                              borderWidth: 1.5,
+                              pointRadius: 5,
+                              pointHoverRadius: 7,
+                            },
+                          ],
+                        }}
+                        options={{
+                          ...commonOptions,
+                          scales: {
+                            x: {
+                              ...commonOptions.scales.x,
+                              title: {
+                                display: true,
+                                text: `PC1 (${((referenceStats?.pca?.explained_variance_ratio?.[0] || 0.29) * 100).toFixed(1)}% variance)`,
+                                color: '#94a3b8',
+                                font: { family: 'Inter, system-ui, sans-serif', size: 12, weight: '600' },
+                              },
+                            },
+                            y: {
+                              ...commonOptions.scales.y,
+                              title: {
+                                display: true,
+                                text: `PC2 (${((referenceStats?.pca?.explained_variance_ratio?.[1] || 0.114) * 100).toFixed(1)}% variance)`,
+                                color: '#94a3b8',
+                                font: { family: 'Inter, system-ui, sans-serif', size: 12, weight: '600' },
+                              },
+                            },
+                          },
+                        }}
+                      />
+                    ) : (
+                      <div className="h-full flex items-center justify-center text-xs font-sans text-slate-500">
+                        PCA projection ready
+                      </div>
+                    )}
+                  </div>
+                )}
+                <p className="text-xs sm:text-sm font-sans text-slate-300 leading-relaxed bg-slate-900/60 p-2.5 rounded-xl border border-slate-800/80">
+                  {stats?.pcaTakeaway || 'Evaluating manifold spread…'}
                 </p>
               </div>
 
               {/* 3. Frequency Content: Radial 2D FFT Power Spectrum */}
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-mono font-bold text-slate-300">
+                  <span className="text-sm font-semibold font-sans text-slate-200">
                     3. Radially Averaged FFT Spectrum
                   </span>
-                  <span className="text-[10px] font-mono text-slate-500">
-                    Log Power
-                  </span>
+                  <div className="flex items-center space-x-2">
+                    <span className="text-xs font-mono text-cyan-300" title="High-frequency power relative to real CIFAR-10">
+                      HF: {stats ? `${Math.round(stats.fftHfRatio * 100)}%` : '—'}
+                    </span>
+                    <ChartExportBtn chartRef={chartRefs.fft[m]} filename={`${m}_fft_spectrum.png`} />
+                  </div>
                 </div>
 
-                <div className="h-40 w-full bg-slate-950/70 rounded-2xl border border-slate-800 p-2 relative">
-                  {stats ? (
-                    <Line
-                      data={{
-                        labels: Array.from({ length: 16 }, (_, i) => `r=${i}`),
-                        datasets: [
-                          {
-                            label: `${theme.name} Radial Spectrum`,
-                            data: Array.from(stats.spectrum).map(p => Math.log10(Math.max(1e-4, p))),
-                            borderColor: theme.hex,
-                            backgroundColor: 'transparent',
-                            borderWidth: 1.5,
-                            pointRadius: 2,
+                {isFftMissing ? (
+                  <ChartMissingFallback
+                    title="Radially Averaged FFT Spectrum"
+                    missingField="radial_spectrum_real"
+                    description="Run scripts/make_reference_stats.py to export CIFAR-10 power spectrum."
+                  />
+                ) : (
+                  <div className="h-48 w-full bg-slate-900/90 rounded-2xl border border-slate-700/80 p-2.5 relative">
+                    {stats ? (
+                      <Line
+                        ref={chartRefs.fft[m]}
+                        data={{
+                          labels: Array.from({ length: 16 }, (_, i) => String(i)),
+                          datasets: [
+                            {
+                              label: `${theme.name} Generated`,
+                              data: Array.from(stats.spectrum).map(p => Math.log10(Math.max(1e-4, p))),
+                              borderColor: theme.hex,
+                              backgroundColor: theme.hex,
+                              borderWidth: 2,
+                              pointRadius: 2,
+                            },
+                            {
+                              label: 'CIFAR-10 Real (Ref)',
+                              data: referenceStats.radial_spectrum_real.map(p => Math.log10(Math.max(1e-4, p))),
+                              borderColor: '#94a3b8',
+                              backgroundColor: '#94a3b8',
+                              borderDash: [5, 4],
+                              borderWidth: 2,
+                              pointRadius: 2,
+                            },
+                          ],
+                        }}
+                        options={{
+                          ...commonOptions,
+                          scales: {
+                            x: {
+                              ...commonOptions.scales.x,
+                              title: {
+                                display: true,
+                                text: 'Spatial frequency (cycles per image, low to high)',
+                                color: '#94a3b8',
+                                font: { family: 'Inter, system-ui, sans-serif', size: 12, weight: '600' },
+                              },
+                            },
+                            y: {
+                              ...commonOptions.scales.y,
+                              title: {
+                                display: true,
+                                text: 'log10 power',
+                                color: '#94a3b8',
+                                font: { family: 'Inter, system-ui, sans-serif', size: 12, weight: '600' },
+                              },
+                            },
                           },
-                        ],
-                      }}
-                      options={{
-                        ...commonOptions,
-                        scales: {
-                          ...commonOptions.scales,
-                          y: { min: -3, max: 3, ...commonOptions.scales.y },
-                        },
-                      }}
-                    />
-                  ) : (
-                    <div className="h-full flex items-center justify-center text-xs font-mono text-slate-500">
-                      Computing FFT…
-                    </div>
-                  )}
-                </div>
-                <p className="text-[10px] font-mono text-slate-500 leading-tight">
-                  High-frequency falloff indicates blur (typical of β-VAE unimodal Gaussian prior).
+                        }}
+                      />
+                    ) : (
+                      <div className="h-full flex items-center justify-center text-xs font-sans text-slate-500">
+                        Computing FFT…
+                      </div>
+                    )}
+                  </div>
+                )}
+                <p className="text-xs sm:text-sm font-sans text-slate-300 leading-relaxed bg-slate-900/60 p-2.5 rounded-xl border border-slate-800/80">
+                  {stats?.fftTakeaway || 'Analyzing frequency falloff…'}
                 </p>
               </div>
 
               {/* 4. Per-Image Quality Strip: 16 Bars with Thumbnails */}
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-mono font-bold text-slate-300">
+                  <span className="text-sm font-semibold font-sans text-slate-200">
                     4. Per-Tile Quality Strip
                   </span>
-                  <span className="text-[10px] font-mono text-slate-500">
+                  <span className="text-xs font-sans text-slate-400">
                     Click to zoom
                   </span>
                 </div>
 
-                <div className="grid grid-cols-8 gap-1.5 p-2 rounded-2xl bg-slate-950/70 border border-slate-800">
+                <div className="grid grid-cols-8 gap-1.5 p-2 rounded-2xl bg-slate-900/80 border border-slate-700/80">
                   {stats?.perImageMetrics.map((tile, i) => (
                     <div
                       key={i}
@@ -495,7 +709,7 @@ export default function LiveLabGraphsView({
                       onMouseEnter={() => onHighlightTile?.(m, i)}
                       className="flex flex-col items-center space-y-1 cursor-pointer group/tile"
                     >
-                      <div className="w-full h-8 bg-slate-900 rounded-sm relative overflow-hidden flex items-end">
+                      <div className="w-full h-8 bg-slate-950 rounded-sm relative overflow-hidden flex items-end">
                         <div
                           className="w-full rounded-sm transition-all"
                           style={{
@@ -513,7 +727,7 @@ export default function LiveLabGraphsView({
                     </div>
                   ))}
                 </div>
-                <p className="text-[10px] font-mono text-slate-500 leading-tight">
+                <p className="text-xs sm:text-sm font-sans text-slate-400 leading-tight">
                   Bar height = Laplacian sharpness. Hover highlights tile; click opens zoom.
                 </p>
               </div>
@@ -523,17 +737,17 @@ export default function LiveLabGraphsView({
       </div>
 
       {/* ── 5. Summary Table "This Run" (One row per model) ── */}
-      <div className="p-6 rounded-3xl glass-panel border border-slate-800 bg-slate-950/80 space-y-4">
+      <div className="p-6 rounded-3xl glass-panel border border-slate-800 bg-slate-950/80 space-y-4 font-sans">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <div>
-            <h4 className="text-sm font-bold font-mono text-white tracking-tight">
+            <h4 className="text-base font-bold text-white tracking-tight font-sans">
               5. Per-Run Statistical Summary Table
             </h4>
-            <p className="text-xs font-mono text-slate-400">
+            <p className="text-xs sm:text-sm font-sans text-slate-400">
               Computed strictly from the 16 generated tiles of this batch. Tabular numbers only; best value in bold.
             </p>
           </div>
-          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
+          <span className="px-3 py-1 rounded-full text-xs font-mono bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
             Current Batch
           </span>
         </div>
@@ -597,7 +811,7 @@ export default function LiveLabGraphsView({
         </div>
 
         {/* ── 6. Benchmark Context Strip Under Table ── */}
-        <div className="p-3.5 rounded-2xl bg-slate-900/60 border border-slate-800 text-[11px] font-mono text-slate-400 space-y-1">
+        <div className="p-3.5 rounded-2xl bg-slate-900/60 border border-slate-800 text-xs sm:text-sm font-sans text-slate-300 space-y-1">
           <div className="flex items-center space-x-2 text-cyan-300 font-bold">
             <Info className="w-4 h-4 text-cyan-400" />
             <span>Benchmark Population Context (N = 5,000, 5 seeds):</span>
@@ -605,7 +819,7 @@ export default function LiveLabGraphsView({
           <p className="text-slate-300">
             16 images are too few for FID; benchmark metrics derived under standardized Kaggle protocol (N = 5,000 per seed).
           </p>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 font-mono text-xs text-slate-400">
             <div>β-VAE: FID {CANONICAL_METRICS.vae.fid} · Recall {CANONICAL_METRICS.vae.recall}</div>
             <div>WGAN-GP: FID {CANONICAL_METRICS.wgan.fid} · Recall {CANONICAL_METRICS.wgan.recall} (Collapsed)</div>
             <div>DDPM: FID {CANONICAL_METRICS.ddpm.fid} · Recall {CANONICAL_METRICS.ddpm.recall} · Cov {CANONICAL_METRICS.ddpm.coverage}</div>

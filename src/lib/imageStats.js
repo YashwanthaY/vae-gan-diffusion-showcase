@@ -343,34 +343,137 @@ export function radialPowerSpectrum(real, imag, width = 32, height = 32, numBins
 
 /**
  * 7. Project 32x32x3 image onto PCA components from reference_stats.json
- * @param {Uint8ClampedArray|number[]} rgbaPixels - 4096 bytes (1024 pixels)
+ * Supports either 3072 raw float array (CHW planar) or 4096-byte RGBA buffer.
+ * @param {Uint8ClampedArray|number[]|Float32Array|Float64Array} rgbaPixels
  * @param {number[]} pcaMean - 3072 floats
  * @param {number[][]} pcaComponents - [comp1 (3072), comp2 (3072)]
  */
 export function pcaProject(rgbaPixels, pcaMean, pcaComponents) {
-  if (!pcaMean || !pcaComponents || pcaComponents.length < 2) {
+  if (!rgbaPixels || !pcaMean || !pcaComponents || pcaComponents.length < 2) {
     return { pc1: 0, pc2: 0 };
   }
 
-  // Extract flattened RGB in [0, 1]
-  let pc1 = 0;
-  let pc2 = 0;
   const comp1 = pcaComponents[0];
   const comp2 = pcaComponents[1];
+  let pc1 = 0;
+  let pc2 = 0;
 
-  let pIdx = 0;
-  for (let i = 0; i < rgbaPixels.length; i += 4) {
-    const r = (rgbaPixels[i] / 255) - (pcaMean[pIdx] || 0);
-    const g = (rgbaPixels[i + 1] / 255) - (pcaMean[pIdx + 1] || 0);
-    const b = (rgbaPixels[i + 2] / 255) - (pcaMean[pIdx + 2] || 0);
+  // Handle 3072-vector directly (planar CHW)
+  if (rgbaPixels.length === 3072) {
+    for (let i = 0; i < 3072; i++) {
+      const val = rgbaPixels[i];
+      const diff = val - (pcaMean[i] || 0);
+      pc1 += diff * comp1[i];
+      pc2 += diff * comp2[i];
+    }
+    return { pc1, pc2 };
+  }
 
-    pc1 += r * comp1[pIdx] + g * comp1[pIdx + 1] + b * comp1[pIdx + 2];
-    pc2 += r * comp2[pIdx] + g * comp2[pIdx + 1] + b * comp2[pIdx + 2];
+  // Handle 4096-byte RGBA buffer (interleaved HWC RGBA -> planar CIFAR-10 CHW)
+  const numPixels = Math.min(1024, Math.floor(rgbaPixels.length / 4));
+  for (let k = 0; k < numPixels; k++) {
+    const idx = k * 4;
+    const rDiff = (rgbaPixels[idx] / 255) - (pcaMean[k] || 0);
+    const gDiff = (rgbaPixels[idx + 1] / 255) - (pcaMean[1024 + k] || 0);
+    const bDiff = (rgbaPixels[idx + 2] / 255) - (pcaMean[2048 + k] || 0);
 
-    pIdx += 3;
+    pc1 += rDiff * comp1[k] + gDiff * comp1[1024 + k] + bDiff * comp1[2048 + k];
+    pc2 += rDiff * comp2[k] + gDiff * comp2[1024 + k] + bDiff * comp2[2048 + k];
   }
 
   return { pc1, pc2 };
+}
+
+/**
+ * Compute centroid and mean Euclidean distance to centroid for 2D points.
+ * @param {Array<{pc1: number, pc2: number}|number[]>} points
+ * @returns {number}
+ */
+export function computeBatchCentroidSpread(points) {
+  if (!Array.isArray(points) || points.length === 0) return 0;
+  let sumX = 0, sumY = 0;
+  for (const p of points) {
+    const x = p.pc1 !== undefined ? p.pc1 : p[0];
+    const y = p.pc2 !== undefined ? p.pc2 : p[1];
+    sumX += x;
+    sumY += y;
+  }
+  const meanX = sumX / points.length;
+  const meanY = sumY / points.length;
+  let distSum = 0;
+  for (const p of points) {
+    const x = p.pc1 !== undefined ? p.pc1 : p[0];
+    const y = p.pc2 !== undefined ? p.pc2 : p[1];
+    distSum += Math.sqrt((x - meanX) ** 2 + (y - meanY) ** 2);
+  }
+  return distSum / points.length;
+}
+
+/**
+ * Dynamic Takeaway for PCA Scatter based on generated spread vs real reference spread.
+ * @param {number} spreadRatio
+ * @returns {string}
+ */
+export function computePcaTakeaway(spreadRatio) {
+  if (typeof spreadRatio !== 'number' || isNaN(spreadRatio)) return 'Awaiting PCA data…';
+  const ratioStr = `${spreadRatio.toFixed(2)}x`;
+  if (spreadRatio < 0.5) {
+    return `Spread is ${ratioStr} the real spread: tight cluster, possible mode collapse.`;
+  } else if (spreadRatio <= 1.5) {
+    return `Spread is ${ratioStr} the real spread: spread comparable to real data.`;
+  } else {
+    return `Spread is ${ratioStr} the real spread: wider than real data.`;
+  }
+}
+
+/**
+ * High-frequency power ratio (bins 12..15) of generated spectrum vs real CIFAR-10.
+ * @param {Array<number>|Float64Array} genSpectrum
+ * @param {Array<number>|Float64Array} realSpectrum
+ * @returns {number}
+ */
+export function computeFftHfRatio(genSpectrum, realSpectrum) {
+  if (!genSpectrum || !realSpectrum || genSpectrum.length < 16 || realSpectrum.length < 16) return 1;
+  let genHfSum = 0;
+  let realHfSum = 0;
+  for (let b = 12; b < 16; b++) {
+    genHfSum += Math.max(0, genSpectrum[b]);
+    realHfSum += Math.max(0, realSpectrum[b]);
+  }
+  return realHfSum > 0 ? (genHfSum / realHfSum) : 1;
+}
+
+/**
+ * Dynamic Takeaway for Radially Averaged FFT Spectrum based on high-frequency power ratio.
+ * @param {number} hfRatio
+ * @returns {string}
+ */
+export function computeFftTakeaway(hfRatio) {
+  if (typeof hfRatio !== 'number' || isNaN(hfRatio)) return 'Awaiting spectrum…';
+  const pct = Math.round(hfRatio * 100);
+  if (pct < 50) {
+    return `High-frequency power is ${pct}% of real: significant blur and loss of high-frequency detail.`;
+  } else if (pct <= 120) {
+    return `High-frequency power is ${pct}% of real: frequency spectrum closely matches real CIFAR-10.`;
+  } else {
+    return `High-frequency power is ${pct}% of real: elevated high-frequency energy (checkerboard or noise artifacts).`;
+  }
+}
+
+/**
+ * Dynamic Takeaway for Pixel Distribution W1 distance to CIFAR-10 training set.
+ * @param {number} meanW1
+ * @returns {string}
+ */
+export function computeHistogramTakeaway(meanW1) {
+  if (typeof meanW1 !== 'number' || isNaN(meanW1)) return 'Awaiting pixel distribution…';
+  if (meanW1 < 0.04) {
+    return `Mean W₁ = ${meanW1.toFixed(3)}: pixel intensity distribution closely matches CIFAR-10 training set.`;
+  } else if (meanW1 <= 0.09) {
+    return `Mean W₁ = ${meanW1.toFixed(3)}: moderate distribution shift compared to CIFAR-10 training set.`;
+  } else {
+    return `Mean W₁ = ${meanW1.toFixed(3)}: severe distribution shift; colour or brightness bias detected.`;
+  }
 }
 
 /**

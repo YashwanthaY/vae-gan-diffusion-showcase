@@ -4,3 +4,4 @@ build/
 .env
 .env.local
 build_err.txt
+scripts/cifar_cache/
