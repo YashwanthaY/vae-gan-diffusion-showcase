@@ -75,3 +75,4 @@ with open(p, "w") as f:
     json.dump(out, f)
 
 print("saved", p, os.path.getsize(p) // 1024, "KB; explained variance", out["pca"]["explained_variance_ratio"])
+
