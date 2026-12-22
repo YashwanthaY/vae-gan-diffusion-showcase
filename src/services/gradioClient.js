@@ -1,6 +1,28 @@
 import { Client } from "@gradio/client";
-import { SPACE_ID, API_TIMEOUT_MS } from "../config.js";
+import { SPACE_ID, API_TIMEOUT_MS, CIFAR10_CLASSES } from "../config.js";
 import { generateRandomSeed31, fastTileHash, sha1Hex } from "../utils/seedGenerator.js";
+
+const CLASS_ALIAS_TO_CANONICAL = {
+  airplane: "airplane",
+  plane: "airplane",
+  automobile: "automobile",
+  car: "automobile",
+  bird: "bird",
+  cat: "cat",
+  deer: "deer",
+  dog: "dog",
+  frog: "frog",
+  horse: "horse",
+  ship: "ship",
+  truck: "truck",
+};
+
+export function resolveCifar10ClassIndex(clsName) {
+  const canonical = CLASS_ALIAS_TO_CANONICAL[String(clsName || "").toLowerCase().trim()];
+  if (!canonical) return 5; // dog default
+  const found = CIFAR10_CLASSES.find((c) => c.name === canonical);
+  return found ? found.id : 5;
+}
 
 let clientPromise = null;
 let currentToken  = null;
@@ -63,12 +85,8 @@ export async function getCachedStudioResponse({
   const seedWgan = (seedNum + 2) & 0x7fffffff;
   const seedDdpm = seedNum;
 
-  const validSeeds = [42, 123, 256];
-  const vaeSeedKey = validSeeds[seedVae % validSeeds.length];
-  const wganSeedKey = validSeeds[seedWgan % validSeeds.length];
-  const ddpmSeedKey = validSeeds[seedDdpm % validSeeds.length];
-
-  const normalizedClass = (cls_name || "dog").toLowerCase();
+  const normalizedClass = CLASS_ALIAS_TO_CANONICAL[(cls_name || "dog").toLowerCase().trim()] || "dog";
+  const classIdx = resolveCifar10ClassIndex(normalizedClass);
   const reqId = `${seedNum}_${Date.now()}`;
 
   const classShortMap = {
@@ -80,22 +98,7 @@ export async function getCachedStudioResponse({
   const shortCls = classShortMap[normalizedClass] || normalizedClass;
   const bankIdx = seedDdpm % 3;
 
-  const classGridMap = {
-    airplane: "/img/grids/ddpm_class0_plane.png",
-    plane: "/img/grids/ddpm_class0_plane.png",
-    automobile: "/img/grids/ddpm_class1_car.png",
-    car: "/img/grids/ddpm_class1_car.png",
-    bird: "/img/grids/ddpm_class2_bird.png",
-    cat: "/img/grids/ddpm_class3_cat.png",
-    deer: "/img/grids/ddpm_class4_deer.png",
-    dog: "/img/grids/ddpm_class5_dog.png",
-    frog: "/img/grids/ddpm_class6_frog.png",
-    horse: "/img/grids/ddpm_class7_horse.png",
-    ship: "/img/grids/ddpm_class8_ship.png",
-    truck: "/img/grids/ddpm_class9_truck.png",
-  };
-
-  // Select diverse bank grids across seeds for offline cached mode
+  // Strictly class-filtered cached bank grid (4x4 assembly tops up from same-class bank tiles)
   const ddpmUrl = `/img/bank/ddpm_raw/${shortCls}_seed${bankIdx}.png?v=${reqId}`;
   const vaeUrl = `/img/bank/vae/unconditional_seed${seedVae % 3}.png?v=${reqId}`;
   const wganUrl = `/img/bank/wgan/unconditional_seed${seedWgan % 3}.png?v=${reqId}`;
@@ -106,7 +109,7 @@ export async function getCachedStudioResponse({
     urlToBase64(ddpmUrl),
   ]);
 
-  console.log(`[CachedStudio] Seed: ${seedNum} | VAE=${seedVae} (${vaeSeedKey}), WGAN=${seedWgan} (${wganSeedKey}), DDPM=${seedDdpm} (${ddpmSeedKey}) | ReqId: ${reqId}`);
+  console.log(`[CachedStudio] Class=${normalizedClass} (idx=${classIdx}) | Seed=${seedNum} | VAE=${seedVae}, WGAN=${seedWgan}, DDPM=${seedDdpm} | ReqId=${reqId}`);
 
   return {
     mode: "cached",
@@ -115,6 +118,7 @@ export async function getCachedStudioResponse({
     steps: Number(steps),
     cfg: Number(cfg),
     class: normalizedClass,
+    class_idx: classIdx,
     nfe: 1,
     seconds: 0.12,
     per_model: {
@@ -160,11 +164,13 @@ export async function generateStudio({
   const seedVae = (effectiveSeed + 1) & 0x7fffffff;
   const seedWgan = (effectiveSeed + 2) & 0x7fffffff;
   const seedDdpm = effectiveSeed;
+  const expectedClass = CLASS_ALIAS_TO_CANONICAL[(cls_name || "dog").toLowerCase().trim()] || "dog";
+  const expectedClassIdx = resolveCifar10ClassIndex(expectedClass);
 
   const reqId = `${effectiveSeed}_${Date.now()}`;
-  console.log(`[generateStudio] Dispatching: baseSeed=${effectiveSeed} (VAE=${seedVae}, WGAN=${seedWgan}, DDPM=${seedDdpm}) | ReqID=${reqId}`);
+  console.log(`[generateStudio] Dispatching: class=${expectedClass} (idx=${expectedClassIdx}) | baseSeed=${effectiveSeed} (VAE=${seedVae}, WGAN=${seedWgan}, DDPM=${seedDdpm}) | ReqID=${reqId}`);
 
-  const payload = [cls_name, prompt, steps, cfg, effectiveSeed, enhance, models];
+  const payload = [expectedClass, prompt, steps, cfg, effectiveSeed, enhance, models];
 
   const timeoutPromise = new Promise((_, reject) =>
     setTimeout(() => reject(new Error("API_TIMEOUT")), API_TIMEOUT_MS)
@@ -179,7 +185,14 @@ export async function generateStudio({
     const raw = result?.data?.[0];
     const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
     if (parsed && parsed.per_model && !parsed.error && parsed.mode !== "error") {
+      const returnedClass = CLASS_ALIAS_TO_CANONICAL[(parsed.class || "").toLowerCase().trim()];
+      if (!prompt?.trim() && returnedClass && returnedClass !== expectedClass) {
+        console.warn(`[generateStudio] Class mismatch from Space (expected=${expectedClass}, got=${parsed.class}). Falling back to class-filtered cache.`);
+        return await getCachedStudioResponse({ cls_name: expectedClass, seed: effectiveSeed, steps, cfg });
+      }
       parsed.seed = effectiveSeed;
+      parsed.class = returnedClass || expectedClass;
+      parsed.class_idx = resolveCifar10ClassIndex(parsed.class);
       parsed.seed_offsets = { vae: seedVae, wgan: seedWgan, ddpm: seedDdpm };
       return parsed;
     }

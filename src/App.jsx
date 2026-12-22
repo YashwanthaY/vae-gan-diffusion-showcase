@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { DEFAULTS } from './config.js';
 import Navbar from './components/Navbar';
 import HeroSection from './components/HeroSection';
 import GenerativeLab from './components/GenerativeLab';
@@ -16,8 +17,8 @@ import Footer from './components/Footer';
 export default function App() {
   const [activeModel, setActiveModel] = useState('ddpm');
   const [lastRun, setLastRun] = useState(null);
-  const [steps, setSteps] = useState(50);
-  const [cfg, setCfg] = useState(1.5);
+  const [steps, setSteps] = useState(DEFAULTS.steps);
+  const [cfg, setCfg] = useState(DEFAULTS.cfg);
   const [seed, setSeed] = useState(42);
   const [activeTab, setActiveTab] = useState(0); // Default to Benchmark (Table & Plots)
   const [evidenceTab, setEvidenceTab] = useState('classes');

@@ -7,6 +7,7 @@ import {
 import { GRID, DEFAULTS, CIFAR10_CLASSES, resolvePromptToClass } from '../config.js';
 import { generateStudio, getCachedStudioResponse } from '../services/gradioClient.js';
 import { FID_DISCLAIMER } from '../data/results.js';
+import { CANONICAL_METRICS } from '../data/metrics.js';
 import TileGrid from './TileGrid.jsx';
 import { assemble16Tiles } from '../utils/tileAssembler.js';
 import { computeAllTileMetrics } from '../utils/imageMetrics.js';
@@ -164,7 +165,7 @@ export default function GenerativeLab({
   const [internalSteps, setInternalSteps] = useState(DEFAULTS.steps);
   const [internalCfg, setInternalCfg]     = useState(DEFAULTS.cfg);
   const [internalSeed, setInternalSeed]   = useState(42);
-  const [enhance, setEnhance]         = useState(false);
+  const [enhance, setEnhance]         = useState(DEFAULTS.enhance);
   const [hfToken, setHfToken]         = useState('');
   const [showToken, setShowToken]     = useState(false);
 
@@ -193,13 +194,15 @@ export default function GenerativeLab({
   // Lock seed toggle and batch counter
   const [lockSeed, setLockSeed] = useState(false);
   const [batchNum, setBatchNum] = useState(1);
+  const batchNumRef = useRef(1);
+  batchNumRef.current = batchNum;
 
   const randomiseSeed = () => setSeed(generateRandomSeed31());
 
   // Automatically load initial reference samples on mount so the studio is never empty
   useEffect(() => {
     if (!runResult) {
-      getCachedStudioResponse({ cls_name: 'dog', seed: 42, steps: 50, cfg: 1.5 }).then((initialData) => {
+      getCachedStudioResponse({ cls_name: 'dog', seed: 42, steps: DEFAULTS.steps, cfg: DEFAULTS.cfg }).then((initialData) => {
         setRunResult(initialData);
       });
     }
@@ -213,7 +216,7 @@ export default function GenerativeLab({
     const processTiles = async () => {
       const clsName = runResult.class || 'dog';
       const curSeed = runResult.seed || 42;
-      const isLive = runResult.mode === 'live';
+      const isLive = runResult.mode === 'gpu' || runResult.mode === 'cpu';
       const seedOffsets = runResult.seed_offsets || {
         ddpm: curSeed,
         vae: (curSeed + 1) & 0x7fffffff,
@@ -251,7 +254,7 @@ export default function GenerativeLab({
       setModelTiles({ vae: vaeTiles, wgan: wganTiles, ddpm: ddpmTiles });
 
       // Console logging of real seed and tile SHA-1 hashes
-      console.log(`[Studio Batch #${batchNum}] Sourced for baseSeed=${curSeed}:`);
+      console.log(`[Studio Batch #${batchNumRef.current}] Class=${clsName} | Mode=${runResult.mode} | baseSeed=${curSeed}:`);
       console.log(`  β-VAE (seed ${seedOffsets.vae}): ${vaeTiles.length} tiles, Hashes:`, vaeTiles.map(fastTileHash));
       console.log(`  WGAN-GP (seed ${seedOffsets.wgan}): ${wganTiles.length} tiles, Hashes:`, wganTiles.map(fastTileHash));
       console.log(`  DDPM (seed ${seedOffsets.ddpm}): ${ddpmTiles.length} tiles, Hashes:`, ddpmTiles.map(fastTileHash));
@@ -284,7 +287,7 @@ export default function GenerativeLab({
 
     processTiles();
     return () => { isMounted = false; };
-  }, [runResult, batchNum]);
+  }, [runResult, lockSeed]);
 
   // Keyword prompt → class auto-update
   const promptResolved = resolvePromptToClass(prompt);
@@ -314,7 +317,8 @@ export default function GenerativeLab({
     });
 
     const curSeed = result.seed || activeSeed;
-    const isLive = result.mode === 'live';
+    const isLive = result.mode === 'gpu' || result.mode === 'cpu';
+    const resolvedClsName = result.class || cls.name;
     const seedOffsets = result.seed_offsets || {
       ddpm: curSeed,
       vae: (curSeed + 1) & 0x7fffffff,
@@ -324,7 +328,7 @@ export default function GenerativeLab({
     const [vaeTiles, wganTiles, ddpmTiles] = await Promise.all([
       assemble16Tiles({
         modelKey: 'vae',
-        className: cls.name,
+        className: resolvedClsName,
         primarySource: result.per_model?.vae?.grid_png_b64,
         seed: seedOffsets.vae,
         isLive,
@@ -332,7 +336,7 @@ export default function GenerativeLab({
       }),
       assemble16Tiles({
         modelKey: 'wgan',
-        className: cls.name,
+        className: resolvedClsName,
         primarySource: result.per_model?.wgan?.grid_png_b64,
         seed: seedOffsets.wgan,
         isLive,
@@ -340,7 +344,7 @@ export default function GenerativeLab({
       }),
       assemble16Tiles({
         modelKey: 'ddpm',
-        className: cls.name,
+        className: resolvedClsName,
         primarySource: result.per_model?.ddpm?.grid_png_b64,
         seed: seedOffsets.ddpm,
         isLive,
@@ -554,6 +558,10 @@ export default function GenerativeLab({
               </label>
             </div>
           </div>
+
+          <p className="text-xs font-mono text-slate-400">
+            Demo defaults: {DEFAULTS.steps} steps, w = {DEFAULTS.cfg.toFixed(1)}. Reported FID ({CANONICAL_METRICS.ddpm.fid}) was measured at 100 steps.
+          </p>
 
           {/* Generate button: Solid color, no neon glow */}
           <button

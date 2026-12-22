@@ -235,6 +235,7 @@ export default function OutputsTab5Datasets({ studioSliders }) {
               className: cls.name,
               primarySource: tileSheet,
               seed: bSeed,
+              isLive: result?.mode === 'gpu' || result?.mode === 'cpu',
             });
           }
           batches.push({

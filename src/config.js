@@ -12,8 +12,8 @@ export const TILE = 32;
 /** API call timeout in ms before automatic cached-fallback. */
 export const API_TIMEOUT_MS = 60_000;
 
-/** Default slider values for the Live Studio. */
-export const DEFAULTS = { steps: 50, cfg: 1.5 };
+/** Default slider and UI values for the Live Studio. */
+export const DEFAULTS = { steps: 100, cfg: 4.0, enhance: true };
 
 /** Hugging Face Space identifier. */
 export const SPACE_ID = "Yashwantha123/vae-gan-diffusion-demo";
@@ -55,7 +55,7 @@ export function resolvePromptToClass(prompt) {
   if (!prompt?.trim()) return null;
   const lower = prompt.toLowerCase();
   for (const [kw, idx] of Object.entries(KEYWORD_CLASS_MAP)) {
-    if (lower.includes(kw)) return idx;
+    if (new RegExp(`\\b${kw}\\b`, 'i').test(lower)) return idx;
   }
   return null;
 }
